@@ -4,3 +4,16 @@ config BR2_PACKAGE_HOST_ESP_LINUX_BSP
 	  Board support scripts for the ESP32-S31 Linux platform.
 	  Installs image-packaging tools from esp-linux-bsp into
 	  $(HOST_DIR)/share/esp-linux-bsp/tools/.
+
+config BR2_ESP_LINUX_BSP_FLASH_LAYOUT
+	string "ESP32-S31 flash layout file"
+	depends on BR2_PACKAGE_HOST_ESP_LINUX_BSP
+	help
+	  Optional flash layout for an ESP32-S31 with 16 MiB NOR, used
+	  instead of the default installed by host-esp-linux-bsp. Leave
+	  empty to use the BSP default.
+
+	  The path may start with $(BR2_EXTERNAL_<NAME>_PATH); no other
+	  make variable is expanded. The layout is a trusted BSP layout
+	  fragment. Ensuring that its partitions do not overlap and fit
+	  in flash is the user's responsibility.

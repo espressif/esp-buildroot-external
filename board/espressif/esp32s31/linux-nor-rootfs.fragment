@@ -1,0 +1,15 @@
+# NOR flash and JFFS2 root filesystem support.
+# CONFIG_XIP_KERNEL is not set
+# CONFIG_STRICT_KERNEL_RWX is not set
+CONFIG_MTD=y
+CONFIG_MTD_BLOCK=y
+CONFIG_MTD_SPI_NOR=y
+# CONFIG_MTD_SPI_NOR_USE_4K_SECTORS is not set
+CONFIG_SPI=y
+CONFIG_SPI_ESP_MSPI=y
+CONFIG_JFFS2_FS=y
+CONFIG_JFFS2_SUMMARY=y
+# Keep unrelated default-enabled subsystems out of the constrained NOR image.
+# CONFIG_I2C is not set
+# CONFIG_MEDIA_SUPPORT is not set
+# CONFIG_MMC is not set

@@ -1,93 +1,153 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
 #
-# Thin hook: image packaging lives in esp-linux-bsp.
+# SPDX-License-Identifier: Apache-2.0
 
-set -eu
+# Package either the legacy XIP/CramFS image or a non-XIP FIT/JFFS2 image.
+
+set -euo pipefail
 
 IMAGES_DIR="$1"
 STORAGE_TYPE="${2:-nor}"
 
 [ "$STORAGE_TYPE" = "nor" ] || {
-    echo "✗ Error: ESP32-S31 only supports NOR image packaging"
+    echo "Error: ESP32-S31 only supports NOR image packaging" >&2
     exit 1
 }
 
-set -a
-# shellcheck disable=SC1090
-source "${BR2_CONFIG:-${CONFIG_DIR:+$CONFIG_DIR/.config}}" >/dev/null 2>&1 || true
-set +a
+CONFIG_FILE="${BR2_CONFIG:-${CONFIG_DIR:+$CONFIG_DIR/.config}}"
+[ -f "$CONFIG_FILE" ] || {
+    echo "Error: Buildroot configuration not found: ${CONFIG_FILE:-<unset>}" >&2
+    exit 1
+}
 
-fdtoverlay="${HOST_DIR}/bin/fdtoverlay"
-fdtget="${HOST_DIR}/bin/fdtget"
+config_string() {
+    local symbol="$1" value reference name
 
-# True when the DTB has a /soc/flash@* node with linux,mtd-name = "rootfs".
-# The kernel mounts root=mtd:rootfs by that name; the address depends on
-# the flash layout.
+    value="$(sed -n "s/^$symbol=\"\\(.*\\)\"\$/\\1/p" "$CONFIG_FILE")"
+    while [[ $value =~ \$\((BR2_EXTERNAL_[A-Za-z0-9_]+_PATH)\) ]]; do
+        name="${BASH_REMATCH[1]}"
+        reference="\$($name)"
+        [ -n "${!name:-}" ] || {
+            echo "Error: $symbol refers to unknown external tree $reference" >&2
+            return 1
+        }
+        value="${value%%"$reference"*}${!name}${value#*"$reference"}"
+    done
+    case "$value" in
+        *'$'*)
+            echo "Error: $symbol contains an unsupported reference: $value" >&2
+            return 1
+            ;;
+    esac
+    printf '%s' "$value"
+}
+
+KERNEL_TARGET="$(config_string BR2_LINUX_KERNEL_IMAGE_TARGET_NAME)"
+DTB_NAMES="$(config_string BR2_LINUX_KERNEL_INTREE_DTS_NAME)"
+DTBO_FILES="${ESP_LINUX_DTBOS:-}"
+if [ -z "$DTBO_FILES" ]; then
+    for overlay in $(config_string BR2_LINUX_KERNEL_INTREE_DTSO_NAMES); do
+        DTBO_FILES+=" $(basename "$overlay").dtbo"
+    done
+fi
+LAYOUT_KCONFIG="$(config_string BR2_ESP_LINUX_BSP_FLASH_LAYOUT)"
+
+: "${HOST_DIR:=$IMAGES_DIR/../host}"
+BSP_DIR="${ESP_BSP_DIR:-$HOST_DIR/share/esp-linux-bsp}"
+BSP_TOOLS="$BSP_DIR/tools"
+BASE_LAYOUT="$BSP_DIR/configs/esp32s31-layout.cfg"
+if [ -n "${ESP_LAYOUT_CFG:-}" ] && [ -n "$LAYOUT_KCONFIG" ]; then
+    echo "Error: flash layout set by both ESP_LAYOUT_CFG and BR2_ESP_LINUX_BSP_FLASH_LAYOUT" >&2
+    exit 1
+fi
+if [ -n "${ESP_LAYOUT_CFG:-}" ]; then
+    LAYOUT="$ESP_LAYOUT_CFG"
+elif [ -n "$LAYOUT_KCONFIG" ]; then
+    LAYOUT="$LAYOUT_KCONFIG"
+    echo "ESP32-S31 flash layout: $LAYOUT"
+else
+    LAYOUT="$BASE_LAYOUT"
+fi
+export HOST_DIR
+export PATH="$HOST_DIR/bin:$PATH"
+export ESP_LAYOUT_BASE="$BASE_LAYOUT"
+
+[ -d "$BSP_TOOLS" ] || {
+    echo "Error: esp-linux-bsp tools not found: $BSP_TOOLS" >&2
+    exit 1
+}
+[ -f "$LAYOUT" ] || {
+    echo "Error: ESP32-S31 layout not found: $LAYOUT" >&2
+    exit 1
+}
+
+DTB_NAME="$(basename "${DTB_NAMES%% *}").dtb"
+DTB="$IMAGES_DIR/$DTB_NAME"
+
 has_rootfs_node() {
     local node
-    for node in $("$fdtget" -l "$1" /soc 2>/dev/null | grep '^flash@'); do
-        [ "$("$fdtget" "$1" "/soc/$node" linux,mtd-name 2>/dev/null)" = rootfs ] && return 0
+    for node in $("$HOST_DIR/bin/fdtget" -l "$1" /soc 2>/dev/null | grep '^flash@'); do
+        [ "$("$HOST_DIR/bin/fdtget" "$1" "/soc/$node" linux,mtd-name 2>/dev/null)" = rootfs ] &&
+            return 0
     done
     return 1
 }
 
-apply_kernel_overlays() {
-    # ESP_LINUX_DTBOS is the list of overlays Buildroot built for this
-    # kernel (see external.mk).
-    [ -n "${ESP_LINUX_DTBOS:-}" ] || return 0
-
-    local dtb_name dtb merged_dtb overlay_name
-    local overlays=()
-
-    dtb_name="$(basename "${BR2_LINUX_KERNEL_INTREE_DTS_NAME%% *}").dtb"
-    dtb="$IMAGES_DIR/$dtb_name"
-    merged_dtb="${dtb}.merged"
-
-    [ -f "$dtb" ] || {
-        echo "✗ Error: kernel DTB not found: $dtb"
-        exit 1
-    }
-    [ -x "$fdtoverlay" ] || {
-        echo "✗ Error: fdtoverlay not found: $fdtoverlay"
-        exit 1
-    }
-
-    for overlay_name in $ESP_LINUX_DTBOS; do
-        [ -f "$IMAGES_DIR/$overlay_name" ] || {
-            echo "✗ Error: kernel DT overlay not found: $IMAGES_DIR/$overlay_name"
+if [ -n "$DTBO_FILES" ]; then
+    overlays=()
+    for overlay in $DTBO_FILES; do
+        overlay="$IMAGES_DIR/$(basename "$overlay")"
+        [ -f "$overlay" ] || {
+            echo "Error: kernel DT overlay not found: $overlay" >&2
             exit 1
         }
-        overlays+=("$IMAGES_DIR/$overlay_name")
+        overlays+=("$overlay")
     done
-
-    echo "Applying kernel DT overlays to $dtb_name"
-    "$fdtoverlay" -i "$dtb" -o "$merged_dtb" "${overlays[@]}"
-
-    if [ -x "$fdtget" ] && ! has_rootfs_node "$merged_dtb"; then
-        echo "✗ Error: merged ESP32-S31 DTB does not define the rootfs MTD device"
+    "$HOST_DIR/bin/fdtoverlay" -i "$DTB" -o "$DTB.merged" "${overlays[@]}"
+    has_rootfs_node "$DTB.merged" || {
+        echo "Error: merged ESP32-S31 DTB does not define the rootfs MTD device" >&2
         exit 1
-    fi
-
-    mv "$merged_dtb" "$dtb"
-}
-
-# Locate esp-linux-bsp. Resolution order:
-#   1) ESP_BSP_DIR if set (manual override / CI).
-#   2) host package install dir (when BR2_PACKAGE_HOST_ESP_LINUX_BSP fetched it).
-#   3) sibling checkout next to the buildroot tree (dev convenience).
-if [ -z "${ESP_BSP_DIR:-}" ]; then
-    if [ -x "${HOST_DIR:-}/share/esp-linux-bsp/tools/buildroot_post_image.sh" ]; then
-        ESP_BSP_DIR="${HOST_DIR}/share/esp-linux-bsp"
-    else
-        ESP_BSP_DIR="$(pwd)/../esp-linux-bsp"
-    fi
-fi
-ORCH="$ESP_BSP_DIR/tools/buildroot_post_image.sh"
-if [ ! -x "$ORCH" ]; then
-    echo "✗ Error: esp-linux-bsp orchestrator not found: $ORCH (set ESP_BSP_DIR)"
-    exit 1
+    }
+    mv "$DTB.merged" "$DTB"
 fi
 
-apply_kernel_overlays
+SPL="$IMAGES_DIR/spl_app.bin"
+"$BSP_TOOLS/gen_spl_img.sh" \
+    "$IMAGES_DIR/u-boot-spl-dtb.bin" "$SPL" "$LAYOUT"
 
-exec "$ORCH" esp32s31 "$STORAGE_TYPE" "$IMAGES_DIR"
+case "$KERNEL_TARGET" in
+    xipImage)
+        KERNEL="$IMAGES_DIR/xipImage"
+        ROOTFS="$IMAGES_DIR/rootfs.cramfs"
+        ;;
+    Image)
+        KERNEL="$IMAGES_DIR/fit_kernel.itb"
+        ROOTFS="$IMAGES_DIR/rootfs.jffs2"
+        "$BSP_TOOLS/gen_fit_kernel.sh" \
+            -c "$LAYOUT" \
+            -k "$IMAGES_DIR/Image" \
+            -d "$DTB" \
+            -O "$KERNEL"
+        ;;
+    *)
+        echo "Error: unsupported ESP32-S31 kernel target: $KERNEL_TARGET" >&2
+        exit 1
+        ;;
+esac
+
+for input in "$SPL" "$IMAGES_DIR/u-boot.itb" "$DTB" "$KERNEL" "$ROOTFS"; do
+    [ -f "$input" ] || {
+        echo "Error: required image not found: $input" >&2
+        exit 1
+    }
+done
+
+"$BSP_TOOLS/gen_nor_image.sh" \
+    -c "$LAYOUT" \
+    -O "$IMAGES_DIR/s31_full_flash.bin" \
+    -s "$SPL" \
+    -b "$IMAGES_DIR/u-boot.itb" \
+    -d "$DTB" \
+    -k "$KERNEL" \
+    -r "$ROOTFS"
