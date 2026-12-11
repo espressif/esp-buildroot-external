@@ -22,6 +22,12 @@ define HOST_ESP_LINUX_BSP_INSTALL_CMDS
 		$(HOST_DIR)/share/esp-linux-bsp/tools/gen_fit_boot0_esp32s31.sh
 	$(INSTALL) -D -m 0755 $(@D)/tools/gen_spl_img_esp32s31.sh \
 		$(HOST_DIR)/share/esp-linux-bsp/tools/gen_spl_img_esp32s31.sh
+	$(INSTALL) -D -m 0755 $(@D)/tools/gen_fit_kernel.sh \
+		$(HOST_DIR)/share/esp-linux-bsp/tools/gen_fit_kernel.sh
+	$(INSTALL) -D -m 0755 $(@D)/tools/gen_nor_image.sh \
+		$(HOST_DIR)/share/esp-linux-bsp/tools/gen_nor_image.sh
+	$(INSTALL) -D -m 0755 $(@D)/tools/gen_spl_img.sh \
+		$(HOST_DIR)/share/esp-linux-bsp/tools/gen_spl_img.sh
 endef
 
 $(eval $(host-generic-package))
